@@ -14,35 +14,58 @@ import os
 import shutil
 
 
-def call(args, sandboxed_rsync=True, **kwargs):
-    # Make sure the environmental variables for the ssh agent get through.
-    env = os.environ.copy()
-    if sandboxed_rsync:
-        env["LD_LIBRARY_PATH"] = "external/amd64_debian_sysroot/usr/lib/x86_64-linux-gnu/:external/amd64_debian_sysroot/lib/x86_64-linux-gnu/"
-    subprocess.check_call(
-        args,
-        **kwargs,
-        env=env,
-    )
+# Possible locations of the sysroot relative to the runfiles _main directory,
+# for bzlmod and WORKSPACE builds.
+_SYSROOT_CANDIDATES = [
+    "../amd64_debian_sysroot+",
+    "../amd64_debian_sysroot~",
+    "../amd64_debian_sysroot",
+    "external/amd64_debian_sysroot",
+]
 
 
-def install(ssh_target,
-            pkg,
-            channel,
-            ssh_path,
-            scp_path,
-            sandboxed_rsync=True):
+def find_sysroot():
+    for candidate in _SYSROOT_CANDIDATES:
+        if os.path.isdir(candidate):
+            return os.path.abspath(candidate)
+    raise FileNotFoundError(
+        "Could not find amd64_debian_sysroot in runfiles; tried " +
+        ", ".join(_SYSROOT_CANDIDATES))
+
+
+def sandboxed_command(sysroot, binary):
+    """Returns the argv prefix for running a sysroot binary.
+
+    The sysroot binaries must run on the sysroot's own dynamic loader.
+    Pointing the host's loader at the sysroot glibc via LD_LIBRARY_PATH
+    crashes whenever the host glibc version differs from the sysroot's.
+    """
+    library_path = ":".join([
+        os.path.join(sysroot, "usr/lib/x86_64-linux-gnu"),
+        os.path.join(sysroot, "lib/x86_64-linux-gnu"),
+    ])
+    return [
+        os.path.join(sysroot, "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        "--library-path",
+        library_path,
+        os.path.join(sysroot, binary),
+    ]
+
+
+def call(args, **kwargs):
+    subprocess.check_call(args, **kwargs)
+
+
+def install(ssh_target, pkg, channel, ssh_cmd, scp_cmd):
     """Installs a package from NI on the ssh target."""
     print("Installing", pkg)
     PKG_URL = f"http://download.ni.com/ni-linux-rt/feeds/academic/2023/arm/{channel}/cortexa9-vfpv3/{pkg}"
     subprocess.check_call(["wget", PKG_URL, "-O", pkg])
     try:
-        call([scp_path, "-S", ssh_path, pkg, ssh_target + ":/tmp/" + pkg],
-             sandboxed_rsync=sandboxed_rsync)
-        call([ssh_path, ssh_target, "opkg", "install", "/tmp/" + pkg],
-             sandboxed_rsync=sandboxed_rsync)
-        call([ssh_path, ssh_target, "rm", "/tmp/" + pkg],
-             sandboxed_rsync=sandboxed_rsync)
+        # scp -S takes a single program path, so let scp find ssh itself.
+        call(scp_cmd + [pkg, ssh_target + ":/tmp/" + pkg])
+        call(ssh_cmd + [ssh_target, "opkg", "install", "/tmp/" + pkg])
+        call(ssh_cmd + [ssh_target, "rm", "/tmp/" + pkg])
     finally:
         subprocess.check_call(["rm", pkg])
 
@@ -101,28 +124,34 @@ def main(argv):
 
     sandboxed_rsync = args.rsync_mode == "sandboxed"
 
-    ssh_path = "external/amd64_debian_sysroot/usr/bin/ssh" if sandboxed_rsync else "ssh"
-    scp_path = "external/amd64_debian_sysroot/usr/bin/scp" if sandboxed_rsync else "scp"
+    if sandboxed_rsync:
+        sysroot = find_sysroot()
+        ssh_cmd = sandboxed_command(sysroot, "usr/bin/ssh")
+        scp_cmd = sandboxed_command(sysroot, "usr/bin/scp")
+        rsync_cmd_prefix = sandboxed_command(sysroot, "usr/bin/rsync")
+    else:
+        ssh_cmd = ["ssh"]
+        scp_cmd = ["scp"]
+        rsync_cmd_prefix = ["rsync"]
 
     # install jq
     try:
-        subprocess.check_call([ssh_path, ssh_target, "jq", "--version"],
+        subprocess.check_call(ssh_cmd + [ssh_target, "jq", "--version"],
                               stdout=subprocess.DEVNULL)
     except subprocess.CalledProcessError as e:
         if e.returncode == 127 and args.type == "roborio":
             print("Didn't find jq on roboRIO, installing jq.")
             install(ssh_target, "jq-lic_1.5-r0.35_cortexa9-vfpv3.ipk", 'extra',
-                    ssh_path, scp_path)
+                    ssh_cmd, scp_cmd)
             install(ssh_target, "libonig-lic_5.9.6-r0.27_cortexa9-vfpv3.ipk",
-                    'extra', ssh_path, scp_path)
+                    'extra', ssh_cmd, scp_cmd)
             install(ssh_target, "libonig2_5.9.6-r0.27_cortexa9-vfpv3.ipk",
-                    'extra', ssh_path, scp_path)
+                    'extra', ssh_cmd, scp_cmd)
             install(ssh_target, "jq_1.5-r0.35_cortexa9-vfpv3.ipk", 'extra',
-                    ssh_path, scp_path)
+                    ssh_cmd, scp_cmd)
 
             call(
-                [ssh_path, ssh_target, "jq", "--version"],
-                sandboxed_rsync=sandboxed_rsync,
+                ssh_cmd + [ssh_target, "jq", "--version"],
                 stdout=subprocess.DEVNULL,
             )
 
@@ -159,18 +188,17 @@ def main(argv):
         if args.type != "pi" and args.type != "orin":
             os.chmod(os.path.join(temp_dir, "starterd"), 0o775 | stat.S_ISUID)
 
-        rsync_cmd = ([
-            "external/amd64_debian_sysroot/usr/bin/rsync"
-            if sandboxed_rsync else "rsync",
+        rsync_cmd = rsync_cmd_prefix + [
             "-e",
-            ssh_path,
+            # rsync splits this on whitespace to build the ssh command line.
+            " ".join(ssh_cmd),
             "-c",
             "-r",
             "-v",
             "--perms",
             "-l",
             temp_dir + "/",
-        ])
+        ]
 
         # If there is only 1 file to transfer, we would overwrite the destination
         # folder.  In that case, specify the full path to the target.
@@ -180,22 +208,21 @@ def main(argv):
             rsync_cmd += ["%s:%s" % (ssh_target, target_dir)]
 
         try:
-            call(rsync_cmd, sandboxed_rsync=sandboxed_rsync)
+            call(rsync_cmd)
         except subprocess.CalledProcessError as e:
             if e.returncode == 127 or e.returncode == 12 and args.type == "roborio":
                 print("Unconfigured roboRIO, installing rsync.")
                 install(ssh_target, "libacl1_2.2.52-r0.310_cortexa9-vfpv3.ipk",
-                        'main', ssh_path, scp_path)
+                        'main', ssh_cmd, scp_cmd)
                 install(ssh_target, "rsync-lic_3.1.3-r0.23_cortexa9-vfpv3.ipk",
-                        'extra', ssh_path, scp_path)
+                        'extra', ssh_cmd, scp_cmd)
                 install(ssh_target, "rsync_3.1.3-r0.23_cortexa9-vfpv3.ipk",
-                        'extra', ssh_path, scp_path)
-                call(rsync_cmd, sandboxed_rsync=sandboxed_rsync)
+                        'extra', ssh_cmd, scp_cmd)
+                call(rsync_cmd)
             elif e.returncode == 11:
                 # Directory wasn't created, make it and try again.  This keeps the happy path fast.
-                call([ssh_path, ssh_target, "mkdir", "-p", target_dir],
-                     sandboxed_rsync=sandboxed_rsync)
-                call(rsync_cmd, sandboxed_rsync=sandboxed_rsync)
+                call(ssh_cmd + [ssh_target, "mkdir", "-p", target_dir])
+                call(rsync_cmd)
             elif e.returncode == -11:
                 print(
                     "On certain host systems the sandboxed ssh/scp/rsync may not work. In this case, ensure that you have rsync installed and pass --@aos//frc/downloader:rsync_mode=host to bazel when running the downloader.",
